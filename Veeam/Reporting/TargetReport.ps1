@@ -18,7 +18,13 @@ each VBR server.
 
 .PARAMETER VBRServer
 One or more VBR server FQDNs or names. If omitted, the script prompts for a
-comma-separated list. Use localhost when running locally on a VBR server.
+server name, comma-separated server names, or a server-list text file. Press Enter
+at the prompt to use localhost.
+
+.PARAMETER ServerListPath
+Optional path to a text file containing VBR server names. Use one server per line;
+comma-separated names are also accepted. Blank lines and lines beginning with # are
+ignored. This parameter can be used instead of, or together with, -VBRServer.
 
 .PARAMETER OutputFolder
 Folder in which to create the HTML, CSV, JSON, and collection log files.
@@ -42,6 +48,13 @@ Open the generated HTML report in the default browser.
 .EXAMPLE
 .\Veeam-Job-Target-Report.ps1 -VBRServer localhost -UseCurrentWindowsCredential
 
+.EXAMPLE
+.\Veeam-Job-Target-Report.ps1 -ServerListPath .\VBRServers.txt -UseCurrentWindowsCredential
+
+.EXAMPLE
+.\Veeam-Job-Target-Report.ps1
+Prompts for a server or text file; pressing Enter selects localhost.
+
 .NOTES
 - Designed for Veeam Backup & Replication 12.x/13.x PowerShell components.
 - Capacity is Veeam's last reported/cached repository capacity, not a live storage scan.
@@ -57,6 +70,9 @@ Open the generated HTML report in the default browser.
 param(
     [Parameter(Position = 0)]
     [string[]]$VBRServer,
+
+    [Alias('ServerFile','ServerList')]
+    [string]$ServerListPath,
 
     [string]$OutputFolder,
 
@@ -471,11 +487,64 @@ function filter(){const term=q.value.toLowerCase();document.querySelectorAll('#j
 
 # Initialization
 $script:CollectionLog = New-Object System.Collections.Generic.List[string]
-if (-not $VBRServer -or $VBRServer.Count -eq 0) {
-    $entered = Read-Host 'Enter one or more VBR server names/FQDNs, separated by commas'
-    $VBRServer = @($entered -split ',' | ForEach-Object { $_.Trim() } | Where-Object { $_ })
+
+function Get-ServersFromTextFile {
+    param([Parameter(Mandatory = $true)][string]$Path)
+
+    if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) {
+        throw "Server-list text file was not found: $Path"
+    }
+
+    $servers = @(
+        Get-Content -LiteralPath $Path -ErrorAction Stop |
+            ForEach-Object { $_.Trim() } |
+            Where-Object { $_ -and -not $_.StartsWith('#') } |
+            ForEach-Object { $_ -split ',' } |
+            ForEach-Object { $_.Trim() } |
+            Where-Object { $_ }
+    )
+
+    if ($servers.Count -eq 0) {
+        throw "Server-list text file contains no server names: $Path"
+    }
+
+    return @($servers | Select-Object -Unique)
 }
-if (-not $VBRServer -or $VBRServer.Count -eq 0) { throw 'At least one VBR server is required.' }
+
+$resolvedServers = New-Object System.Collections.Generic.List[string]
+foreach ($specifiedServer in @($VBRServer)) {
+    foreach ($name in @($specifiedServer -split ',')) {
+        $name = $name.Trim()
+        if ($name) { $resolvedServers.Add($name) | Out-Null }
+    }
+}
+
+if ($ServerListPath) {
+    foreach ($name in @(Get-ServersFromTextFile -Path $ServerListPath)) {
+        $resolvedServers.Add($name) | Out-Null
+    }
+}
+
+if ($resolvedServers.Count -eq 0) {
+    $entered = Read-Host 'Enter a VBR server name, comma-separated names, or a server-list .txt path [localhost]'
+    if ([string]::IsNullOrWhiteSpace($entered)) {
+        $resolvedServers.Add('localhost') | Out-Null
+    }
+    elseif (Test-Path -LiteralPath $entered -PathType Leaf) {
+        foreach ($name in @(Get-ServersFromTextFile -Path $entered)) {
+            $resolvedServers.Add($name) | Out-Null
+        }
+    }
+    else {
+        foreach ($name in @($entered -split ',')) {
+            $name = $name.Trim()
+            if ($name) { $resolvedServers.Add($name) | Out-Null }
+        }
+    }
+}
+
+$VBRServer = @($resolvedServers | Select-Object -Unique)
+if ($VBRServer.Count -eq 0) { throw 'At least one VBR server is required.' }
 
 $timestamp = Get-Date -Format 'yyyyMMdd-HHmmss'
 if (-not $OutputFolder) { $OutputFolder = Join-Path (Get-Location) "Veeam-Job-Report-$timestamp" }
@@ -564,7 +633,7 @@ foreach ($server in $VBRServer) {
             }
         }
     } catch {
-        Write-CollectionLog "Collection failed for $server: $($_.Exception.Message)" ERROR
+        Write-CollectionLog "Collection failed for ${server}: $($_.Exception.Message)" ERROR
     } finally {
         if (Get-Command Disconnect-VBRServer -ErrorAction SilentlyContinue) {
             try { Disconnect-VBRServer -ErrorAction SilentlyContinue | Out-Null } catch { }
