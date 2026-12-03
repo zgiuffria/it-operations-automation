@@ -57,6 +57,7 @@ Prompts for a server or text file; pressing Enter selects localhost.
 
 .NOTES
 - Designed for Veeam Backup & Replication 12.x/13.x PowerShell components.
+- Generic List[T] results are converted with .ToArray() for Windows PowerShell/.NET compatibility.
 - Capacity is Veeam's last reported/cached repository capacity, not a live storage scan.
 - Object storage quotas and some cloud/provider-managed targets may not expose a finite
   capacity through VBR; these are explicitly shown as "Not reported/provider-managed".
@@ -269,7 +270,8 @@ function Get-RepositoryInventory {
             }
         } catch { Write-CollectionLog "Object storage repository enumeration unavailable: $($_.Exception.Message)" WARN }
     }
-    return @($inventory)
+    # Avoid @($genericList), which can throw 'Argument types do not match' on some PowerShell/.NET builds.
+    return $inventory.ToArray()
 }
 
 function Find-RepositoryRecord {
@@ -307,7 +309,7 @@ function Get-JobTargetHints {
         $key = if ($id) { $id } elseif ($name) { $name } else { [string]$target }
         if (-not $seen.ContainsKey($key)) { $seen[$key] = $true; $unique.Add($target) | Out-Null }
     }
-    return @($unique)
+    return $unique.ToArray()
 }
 
 function Get-JobObjectsFriendly {
@@ -403,7 +405,7 @@ function Get-JobsFromAvailableCollectors {
             }
         } catch { Write-CollectionLog "Collector $collector failed: $($_.Exception.Message)" WARN }
     }
-    return @($results)
+    return $results.ToArray()
 }
 
 function Connect-ToVBR {
@@ -633,7 +635,18 @@ foreach ($server in $VBRServer) {
             }
         }
     } catch {
-        Write-CollectionLog "Collection failed for ${server}: $($_.Exception.Message)" ERROR
+        # Preserve actionable diagnostics. The prior version only logged the outer catch line,
+        # which obscured the command that actually failed.
+        $failureDetails = New-Object System.Collections.Generic.List[string]
+        $failureDetails.Add("Collection failed for ${server}: $($_.Exception.Message)") | Out-Null
+        $failureDetails.Add("Exception type: $($_.Exception.GetType().FullName)") | Out-Null
+        if ($_.InvocationInfo) {
+            if ($_.InvocationInfo.ScriptLineNumber) { $failureDetails.Add("Script line: $($_.InvocationInfo.ScriptLineNumber)") | Out-Null }
+            if ($_.InvocationInfo.Line) { $failureDetails.Add("Command: $($_.InvocationInfo.Line.Trim())") | Out-Null }
+            if ($_.InvocationInfo.PositionMessage) { $failureDetails.Add($_.InvocationInfo.PositionMessage.Trim()) | Out-Null }
+        }
+        if ($_.ScriptStackTrace) { $failureDetails.Add("Stack trace: $($_.ScriptStackTrace)") | Out-Null }
+        Write-CollectionLog ($failureDetails.ToArray() -join [Environment]::NewLine) ERROR
     } finally {
         if (Get-Command Disconnect-VBRServer -ErrorAction SilentlyContinue) {
             try { Disconnect-VBRServer -ErrorAction SilentlyContinue | Out-Null } catch { }
@@ -645,16 +658,17 @@ if ($successfulServers.Count -eq 0) { throw 'No VBR servers were successfully qu
 
 $sortedRows = @($allRows | Sort-Object VBRServer,Category,JobName,TargetNumber)
 $sortedRepos = @($allRepos | Sort-Object VBRServer,Name)
+$successfulServerArray = $successfulServers.ToArray()
 $htmlPath = Join-Path $OutputFolder 'Veeam-Job-Target-Report.html'
 $csvPath = Join-Path $OutputFolder 'Veeam-Job-Target-Report.csv'
 $repoCsvPath = Join-Path $OutputFolder 'Veeam-Repository-Capacity.csv'
 $jsonPath = Join-Path $OutputFolder 'Veeam-Job-Target-Report.json'
 $logPath = Join-Path $OutputFolder 'Veeam-Collection.log'
 
-New-HtmlReport -Rows $sortedRows -Repositories $sortedRepos -Servers @($successfulServers) -Generated (Get-Date -Format 'yyyy-MM-dd HH:mm:ss K') -Path $htmlPath
+New-HtmlReport -Rows $sortedRows -Repositories $sortedRepos -Servers $successfulServerArray -Generated (Get-Date -Format 'yyyy-MM-dd HH:mm:ss K') -Path $htmlPath
 $sortedRows | Select-Object VBRServer,JobName,JobId,Collector,JobType,Category,Enabled,ProtectedObjectCount,ProtectedObjects,SourceRelationship,Target,TargetType,TotalBytes,FreeBytes,UsedPercent,TotalCapacity,FreeCapacity,CapacityStatus,CapacityNote | Export-Csv -NoTypeInformation -Encoding UTF8 -Path $csvPath
 $sortedRepos | Select-Object VBRServer,Name,Type,Path,TotalBytes,FreeBytes,UsedBytes,UsedPercent,CapacityNote | Export-Csv -NoTypeInformation -Encoding UTF8 -Path $repoCsvPath
-@{ Generated=(Get-Date).ToString('o'); Servers=@($successfulServers); Jobs=$sortedRows; Repositories=$sortedRepos } | ConvertTo-Json -Depth 8 | Set-Content -Encoding UTF8 -Path $jsonPath
+@{ Generated=(Get-Date).ToString('o'); Servers=$successfulServerArray; Jobs=$sortedRows; Repositories=$sortedRepos } | ConvertTo-Json -Depth 8 | Set-Content -Encoding UTF8 -Path $jsonPath
 $script:CollectionLog | Set-Content -Encoding UTF8 -Path $logPath
 
 Write-Host "`nReport created:" -ForegroundColor Green
@@ -665,4 +679,4 @@ Write-Host "  JSON: $jsonPath"
 Write-Host "  Log: $logPath"
 if ($OpenReport) { Start-Process $htmlPath }
 
-[pscustomobject]@{ HtmlReport=$htmlPath; JobsCsv=$csvPath; RepositoryCsv=$repoCsvPath; Json=$jsonPath; Log=$logPath; Servers=@($successfulServers); JobRows=$sortedRows.Count }
+[pscustomobject]@{ HtmlReport=$htmlPath; JobsCsv=$csvPath; RepositoryCsv=$repoCsvPath; Json=$jsonPath; Log=$logPath; Servers=$successfulServerArray; JobRows=$sortedRows.Count }
