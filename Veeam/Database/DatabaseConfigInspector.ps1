@@ -1,5 +1,6 @@
 # Veeam v13 Database Configuration Inspector
 # Read-only registry inspection
+# Replace the example servers below and run the powershell script.
 
 $servers = 'Server1', 'Server2'
 
