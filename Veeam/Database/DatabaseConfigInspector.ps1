@@ -1,48 +1,53 @@
 # Veeam v13 Database Configuration Inspector
 # Read-only registry inspection
 
-$Path = 'HKLM:\SOFTWARE\Veeam\Veeam Backup and Replication'
+$servers = 'Server1', 'Server2'
 
-if (-not (Test-Path -LiteralPath $Path)) {
-    Write-Error "Veeam registry path not found: $Path"
-    return
-}
+$report = Invoke-Command -ComputerName $servers -ScriptBlock {
+    $key = 'HKLM:\SOFTWARE\Veeam\Veeam Backup and Replication\DatabaseConfigurations'
 
-try {
-    $Registry = Get-ItemProperty -LiteralPath $Path -ErrorAction Stop
+    try {
+        $engine = Get-ItemPropertyValue -LiteralPath $key `
+            -Name SqlActiveConfiguration -ErrorAction Stop
 
-    $Properties = @(
-        'SqlServerName'
-        'SqlInstanceName'
-        'SqlDatabaseName'
-        'PostgreSqlHost'
-        'PostgreSqlPort'
-        'PostgreSqlDatabase'
-    )
-
-    $Results = foreach ($Property in $Properties) {
-        $Value = $Registry.PSObject.Properties[$Property]
-
-        if ($null -ne $Value -and
-            $null -ne $Value.Value -and
-            "$($Value.Value)".Trim()) {
-
-            [PSCustomObject]@{
-                ComputerName = $env:COMPUTERNAME
-                RegistryPath = $Path
-                PropertyName = $Property
-                Value        = $Value.Value
+        switch ($engine) {
+            'MsSql' {
+                $db = Get-ItemProperty -LiteralPath "$key\MsSql" -ErrorAction Stop
+                $dbHost = $db.SqlServerName
+                $instance = $db.SqlInstanceName
             }
+            'PostgreSql' {
+                $db = Get-ItemProperty -LiteralPath "$key\PostgreSql" -ErrorAction Stop
+                $dbHost = $db.SqlHostName
+                $instance = $null
+            }
+            default { throw "Unrecognized database engine: $engine" }
+        }
+
+        if (-not $dbHost -or -not $db.SqlDatabaseName) {
+            throw 'The database host or database name is missing.'
+        }
+
+        [pscustomobject]@{
+            Engine   = $engine
+            DBHost   = $dbHost
+            Instance = $instance
+            Database = $db.SqlDatabaseName
+            Status   = 'OK'
         }
     }
+    catch {
+        [pscustomobject]@{
+            Engine   = $null
+            DBHost   = $null
+            Instance = $null
+            Database = $null
+            Status   = $_.Exception.Message
+        }
+    }
+}
 
-    if ($Results) {
-        $Results | Format-Table -AutoSize
-    }
-    else {
-        Write-Warning 'No recognized database configuration values were found.'
-    }
-}
-catch {
-    Write-Error "Registry inspection failed: $($_.Exception.Message)"
-}
+$report |
+    Select-Object @{Name='VBRServer'; Expression={$_.PSComputerName}},
+        Engine, DBHost, Instance, Database, Status |
+    Format-Table -AutoSize
